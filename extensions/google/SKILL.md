@@ -1,6 +1,6 @@
 ---
 name: google-workspace
-description: Read and edit Google Docs, Sheets and Slides in place, search or export files on Google Drive (shared drives included), create folders, upload files (converting to Docs/Sheets/Slides), move and rename them for an account granted Drive write, and create Gmail drafts whose links are stored exactly as given (with attachments and in-thread replies) — as any configured Google account, picked per call with `account`, through the `google` server in the dangler fleet. Use whenever a task names a Doc, a Sheet, a presentation or a Drive file or folder, e.g. "update the budget sheet", "replace the intro paragraph in this doc", "append these rows", "find the contract in Drive", "upload these PDFs to the shared drive", "turn this .pptx into Slides", "export that doc as text"; and for every email draft that carries a link or an attachment, e.g. "draft the outreach email", "prepare a reply to this thread with the PDF". This is the WRITE path for Docs, Sheets and Slides; never recreate a document to change it. It sends a checked draft only on the user's explicit word for that draft.
+description: Read and edit Google Docs, Sheets and Slides in place, search or export files on Google Drive (shared drives included), create folders, upload files (converting to Docs/Sheets/Slides), move and rename them for an account granted Drive write, list calendars and list, create, update and delete Google Calendar events (with Google Meet links) on any calendar the account can edit, and create Gmail drafts whose links are stored exactly as given (with attachments and in-thread replies) — as any configured Google account, picked per call with `account`, through the `google` server in the dangler fleet. Use whenever a task names a Doc, a Sheet, a presentation or a Drive file or folder, e.g. "update the budget sheet", "replace the intro paragraph in this doc", "append these rows", "find the contract in Drive", "upload these PDFs to the shared drive", "turn this .pptx into Slides", "export that doc as text", "put the five meetings on the Reuniones calendar", "what's on the calendar this week", "add a Meet link to that event"; and for every email draft that carries a link or an attachment, e.g. "draft the outreach email", "prepare a reply to this thread with the PDF". This is the WRITE path for Docs, Sheets and Slides; never recreate a document to change it. It sends a checked draft only on the user's explicit word for that draft.
 ---
 
 # google-workspace — the Docs / Sheets / Slides / Drive / Gmail-drafts name tag
@@ -36,6 +36,9 @@ never a different token.
 | make a folder, upload a file (as is, or `convert_to` doc / sheet / slides) | `drive_create_folder`, `drive_upload` — needs an account with `drive` |
 | reorganize | `drive_move` (into a folder or shared drive, out of every current parent), `drive_rename` |
 | a presentation | `slides_create`, `slides_get` (slide and element objectIds + text), `slides_batch_update` |
+| which calendars an account can use (their ids) | `calendar_list` — needs `calendar.calendarlist.readonly` |
+| a calendar's events, or one event | `calendar_events` (`time_min` defaults to now; `query` free text), `calendar_event_get` |
+| make, change or remove an event (with a Meet link) | `calendar_event_create` (`meet: true`), `calendar_event_update` (only the fields given), `calendar_event_delete` — needs `calendar.events` |
 | which accounts exist | `accounts` |
 | email draft (new, or a reply in its thread), with links and attachments | `gmail_draft_create` |
 | change a draft | `gmail_draft_update` (replaces it whole: pass every field again) |
@@ -77,6 +80,21 @@ never a different token.
   spam filters read. Attachments are local paths the server reads; check they exist first.
 - `gmail_draft_delete` is permanent (drafts skip Trash). Delete only drafts this workflow made.
 
+## Calendar
+
+- `calendar_id` is the id from `calendar_list` (a shared calendar looks like
+  `c_…@group.calendar.google.com`); `primary` is the account's own. Use the account that owns or
+  can edit the calendar.
+- Times: `2026-12-01T15:00` (no offset) is read in `time_zone`, default America/Bogota
+  (`GWS_MCP_TIME_ZONE`); `2026-12-01` is all day, and an all-day `end` is the day after.
+- **Invitations are sends.** `send_updates` defaults to `none`: attendees are added and nobody is
+  emailed. `all` / `externalOnly` emails invitations, changes or cancellations, so it needs the same
+  word as sending a draft (or the project's own sending gate, e.g. envío central's approved list
+  for Oído en Vivo). Without that, create with `none` and say so.
+- Before creating, list the window (`calendar_events` with `time_min`/`time_max`) so an event made
+  earlier is changed with `calendar_event_update`, never duplicated. Report each event's `htmlLink`
+  and `meet`.
+
 ## Rules
 
 - **Edit in place.** `docs_replace` / `sheets_write` on the existing file. Creating a fresh
@@ -85,8 +103,9 @@ never a different token.
   change before a write that touches more than a few cells or paragraphs.
 - The default account's scopes are `documents`, `spreadsheets`, `drive.readonly`,
   `gmail.compose`, `gmail.readonly` (the last only to look up the message a reply answers):
-  it cannot write Drive. Drive write (`drive`) and Slides (`presentations`) belong to the
-  accounts whose entries name them. There is no delete or share tool in any account.
+  it cannot write Drive. Drive write (`drive`), Slides (`presentations`) and Calendar
+  (`calendar.events`, `calendar.calendarlist.readonly`) belong to the accounts whose entries name
+  them. There is no Drive delete or share tool in any account.
 - Before an upload or a move, say what goes where (file, target folder, account); read the
   target folder with `drive_search "'<id>' in parents"` first.
 - A "no token" or "not granted" error means that account needs `gws-mcp auth` (with
@@ -98,7 +117,7 @@ never a different token.
   when a token file changes, so no `drop_server`, reload or restart is needed.
 - While the OAuth app is in Testing (on purpose; never propose publishing it), a token dies
   every 7 days; the same command renews it.
-- A `403 … Google Slides API has not been used in project …` means the API is off in the
+- A `403 … <API> has not been used in project …` (Slides, Calendar…) means the API is off in the
   OAuth client's GCP project; enabling it is the user's call.
 - Ids come from URLs: `docs.google.com/document/d/<id>/…`, `docs.google.com/spreadsheets/d/<id>/…`,
   `docs.google.com/presentation/d/<id>/…`, `drive.google.com/drive/folders/<id>`.

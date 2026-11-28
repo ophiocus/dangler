@@ -55,6 +55,15 @@ PRESENTATIONS = _SCOPE_ROOT + "presentations"
 # Any of these lets drive.about.get name the account; the first two also write.
 DRIVE_ANY = (DRIVE, DRIVE_FILE, DRIVE_READONLY)
 DRIVE_WRITE = (DRIVE, DRIVE_FILE)
+CALENDAR = _SCOPE_ROOT + "calendar"
+CALENDAR_READONLY = _SCOPE_ROOT + "calendar.readonly"
+CALENDAR_EVENTS = _SCOPE_ROOT + "calendar.events"
+CALENDAR_EVENTS_READONLY = _SCOPE_ROOT + "calendar.events.readonly"
+CALENDAR_LIST_READONLY = _SCOPE_ROOT + "calendar.calendarlist.readonly"
+# Which calendar scopes allow what: listing calendars, reading events, writing events.
+CALENDAR_LIST_ANY = (CALENDAR, CALENDAR_READONLY, CALENDAR_LIST_READONLY)
+CALENDAR_READ_ANY = (CALENDAR, CALENDAR_READONLY, CALENDAR_EVENTS, CALENDAR_EVENTS_READONLY)
+CALENDAR_WRITE = (CALENDAR, CALENDAR_EVENTS)
 
 DEFAULT_ACCOUNT = "default"
 DEFAULT_DIR = Path(os.environ.get("GWS_MCP_DIR", str(Path.home() / ".gcp")))
@@ -202,6 +211,31 @@ def require_any(ident: Identity, *scopes: str) -> None:
         )
 
 
+_CHROME_PATHS = (
+    r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+    r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+)
+
+
+def _chrome_browser() -> str | None:
+    """Register Chrome (Default profile) with webbrowser and return its name, or None.
+
+    Python's webbrowser on Windows tries the shell default and then falls back to msedge.exe;
+    on 2026-11-03 this auth opened Edge twice. Carlos, 2026-11-18: Claude never opens Edge.
+    So the consent page goes to Chrome by path, or nowhere (the URL is printed either way).
+    """
+    import shutil
+    import webbrowser
+
+    exe = next((p for p in _CHROME_PATHS if Path(p).exists()), None) or shutil.which("chrome")
+    if not exe:
+        return None
+    webbrowser.register(
+        "gws-chrome", None, webbrowser.GenericBrowser([exe, "--profile-directory=Default", "%s"])
+    )
+    return "gws-chrome"
+
+
 def run_auth(ident: Identity = DEFAULT, open_browser: bool = True, port: int = 0) -> str:
     """Interactive consent. Blocks until the browser round-trip completes. Returns the authorized email."""
     if not ident.client_secret.exists():
@@ -211,10 +245,14 @@ def run_auth(ident: Identity = DEFAULT, open_browser: bool = True, port: int = 0
         )
     flow = InstalledAppFlow.from_client_secrets_file(str(ident.client_secret), list(ident.scopes))
     extra = {"login_hint": ident.login_hint} if ident.login_hint else {}
+    browser = _chrome_browser() if open_browser else None
+    if open_browser and browser is None:
+        open_browser = False  # no Chrome found: print the URL, never fall back to another browser
     creds = flow.run_local_server(
         **extra,
         port=port,
         open_browser=open_browser,
+        browser=browser,
         prompt="consent",
         access_type="offline",
         authorization_prompt_message="Open this URL to authorize gws-mcp:\n{url}\n",

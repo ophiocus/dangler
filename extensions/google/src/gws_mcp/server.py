@@ -1,5 +1,5 @@
-"""gws-mcp server — Google Docs + Sheets CRUD, Drive (read; write for an identity granted it), Slides, Gmail drafts
-(+ send a draft on the owner's word), for one or several Google accounts. stdio transport.
+"""gws-mcp server — Google Docs + Sheets CRUD, Drive (read; write for an identity granted it), Slides, Calendar,
+Gmail drafts (+ send a draft on the owner's word), for one or several Google accounts. stdio transport.
 
 CLI (`--account NAME` picks an identity from the accounts file; without it, the env identity):
   gws-mcp                     run the MCP server (stdio)
@@ -18,9 +18,13 @@ import inspect
 import io
 import json
 import mimetypes
+import os
 import sys
+import uuid
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
@@ -33,7 +37,7 @@ mcp = FastMCP(
     "gws-mcp",
     instructions=(
         "Google Docs and Sheets with full read/write, Google Drive (read; folders, uploads and moves for an account "
-        "granted Drive write), Google Slides, Gmail drafts "
+        "granted Drive write), Google Slides, Google Calendar (calendars and events, with Meet links), Gmail drafts "
         "(create/update/get/delete, and gmail_draft_send — only on the account owner's explicit word for that draft). "
         "Every tool takes an optional `account`: the name of a configured identity (list them with `accounts`); "
         "omitted, the server's own identity is used. "
@@ -579,6 +583,173 @@ def slides_batch_update(presentation_id: str, requests: list[dict[str, Any]]) ->
         return _err(e)
 
 
+# ----------------------------------------------------------------- Calendar
+# Times without an offset are read in `time_zone` (default GWS_MCP_TIME_ZONE, else America/Bogota);
+# a bare date (YYYY-MM-DD) makes an all-day event, whose end date is exclusive (Google's rule).
+DEFAULT_TIME_ZONE = os.environ.get("GWS_MCP_TIME_ZONE", "America/Bogota")
+_SEND_UPDATES = ("none", "all", "externalOnly")
+
+
+def _calendar_read():
+    auth.require_any(_ident(), *auth.CALENDAR_READ_ANY)
+    return _svc("calendar", "v3")
+
+
+def _calendar_write():
+    auth.require_any(_ident(), *auth.CALENDAR_WRITE)
+    return _svc("calendar", "v3")
+
+
+def _zone(time_zone: str | None) -> tuple[str, ZoneInfo]:
+    name = time_zone or DEFAULT_TIME_ZONE
+    return name, ZoneInfo(name)
+
+
+def _when(value: str, time_zone: str | None) -> dict[str, str]:
+    """An event start/end: {"date"} for YYYY-MM-DD, else {"dateTime", "timeZone"}."""
+    name, _ = _zone(time_zone)
+    if len(value) == 10:
+        return {"date": date.fromisoformat(value).isoformat()}
+    return {"dateTime": datetime.fromisoformat(value).isoformat(), "timeZone": name}
+
+
+def _bound(value: str, time_zone: str | None) -> str:
+    """A list bound as RFC 3339 with an offset; a date is its midnight, a naive time is read in the zone."""
+    _, zone = _zone(time_zone)
+    dt = datetime.fromisoformat(value + "T00:00" if len(value) == 10 else value)
+    return (dt if dt.tzinfo else dt.replace(tzinfo=zone)).isoformat()
+
+
+def _send_updates(value: str) -> str:
+    if value not in _SEND_UPDATES:
+        raise ValueError(f"send_updates must be one of {list(_SEND_UPDATES)}")
+    return value
+
+
+def _event_out(e: dict) -> dict[str, Any]:
+    return {
+        "id": e.get("id"), "status": e.get("status"), "summary": e.get("summary"),
+        "start": e.get("start"), "end": e.get("end"), "location": e.get("location"),
+        "description": e.get("description"), "meet": e.get("hangoutLink"), "htmlLink": e.get("htmlLink"),
+        "attendees": [{"email": a.get("email"), "responseStatus": a.get("responseStatus")} for a in e.get("attendees", [])],
+    }
+
+
+def _event_body(summary=None, start=None, end=None, time_zone=None, description=None, location=None,
+                attendees=None, meet=False) -> dict[str, Any]:
+    body: dict[str, Any] = {k: v for k, v in (("summary", summary), ("description", description), ("location", location)) if v is not None}
+    if start is not None:
+        body["start"] = _when(start, time_zone)
+    if end is not None:
+        body["end"] = _when(end, time_zone)
+    if attendees is not None:
+        body["attendees"] = [{"email": a} for a in attendees]
+    if meet:
+        body["conferenceData"] = {"createRequest": {"requestId": uuid.uuid4().hex,
+                                                    "conferenceSolutionKey": {"type": "hangoutsMeet"}}}
+    return body
+
+
+@tool
+def calendar_list() -> str:
+    """The calendars this account can see, as JSON [{id, summary, primary, accessRole, timeZone}]. A calendar's id
+    (e.g. c_…@group.calendar.google.com) is what the event tools take; "primary" is the account's own."""
+    try:
+        auth.require_any(_ident(), *auth.CALENDAR_LIST_ANY)
+        items, page = [], None
+        while True:
+            r = _svc("calendar", "v3").calendarList().list(pageToken=page).execute()
+            items += [{"id": c.get("id"), "summary": c.get("summaryOverride") or c.get("summary"),
+                       "primary": c.get("primary", False), "accessRole": c.get("accessRole"),
+                       "timeZone": c.get("timeZone")} for c in r.get("items", [])]
+            page = r.get("nextPageToken")
+            if not page:
+                return json.dumps(items, ensure_ascii=False)
+    except Exception as e:
+        return _err(e)
+
+
+@tool
+def calendar_events(calendar_id: str = "primary", time_min: str | None = None, time_max: str | None = None,
+                    query: str | None = None, max_results: int = 50, time_zone: str | None = None) -> str:
+    """Events of a calendar in start order, recurring ones expanded. `time_min` defaults to now; bounds are ISO dates
+    or times (no offset = in `time_zone`). `query` is free text. Returns JSON [{id, status, summary, start, end,
+    location, description, meet, htmlLink, attendees}]."""
+    try:
+        name, zone = _zone(time_zone)
+        params: dict[str, Any] = {
+            "calendarId": calendar_id, "singleEvents": True, "orderBy": "startTime", "maxResults": max_results,
+            "timeZone": name, "timeMin": _bound(time_min, name) if time_min else datetime.now(zone).isoformat(),
+        }
+        if time_max:
+            params["timeMax"] = _bound(time_max, name)
+        if query:
+            params["q"] = query
+        r = _calendar_read().events().list(**params).execute()
+        return json.dumps([_event_out(e) for e in r.get("items", [])], ensure_ascii=False)
+    except Exception as e:
+        return _err(e)
+
+
+@tool
+def calendar_event_get(event_id: str, calendar_id: str = "primary") -> str:
+    """One event, as JSON {id, status, summary, start, end, location, description, meet, htmlLink, attendees}."""
+    try:
+        return json.dumps(_event_out(_calendar_read().events().get(calendarId=calendar_id, eventId=event_id).execute()),
+                          ensure_ascii=False)
+    except Exception as e:
+        return _err(e)
+
+
+@tool
+def calendar_event_create(summary: str, start: str, end: str, calendar_id: str = "primary",
+                          time_zone: str | None = None, description: str | None = None, location: str | None = None,
+                          attendees: list[str] | None = None, meet: bool = False, send_updates: str = "none") -> str:
+    """Create an event. `start`/`end`: ISO times (no offset = in `time_zone`, default America/Bogota) or YYYY-MM-DD for
+    an all-day event (end exclusive). `meet` adds a Google Meet link. `attendees` are email addresses; with
+    send_updates "none" (default) nobody is emailed, "all"/"externalOnly" send the invitations, which is a send.
+    Returns the event as JSON (its `meet` is the Meet link)."""
+    try:
+        body = _event_body(summary, start, end, time_zone, description, location, attendees, meet)
+        r = _calendar_write().events().insert(calendarId=calendar_id, body=body, conferenceDataVersion=1,
+                                              sendUpdates=_send_updates(send_updates)).execute()
+        return json.dumps(_event_out(r), ensure_ascii=False)
+    except Exception as e:
+        return _err(e)
+
+
+@tool
+def calendar_event_update(event_id: str, calendar_id: str = "primary", summary: str | None = None,
+                          start: str | None = None, end: str | None = None, time_zone: str | None = None,
+                          description: str | None = None, location: str | None = None,
+                          attendees: list[str] | None = None, meet: bool = False, send_updates: str = "none") -> str:
+    """Change an event in place (same id): only the fields given change. `attendees` replaces the whole list. `meet`
+    true adds a Meet link if it has none. Times and send_updates as in calendar_event_create. Returns the event as JSON."""
+    try:
+        cal = _calendar_write()
+        body = _event_body(summary, start, end, time_zone, description, location, attendees, False)
+        if meet and not cal.events().get(calendarId=calendar_id, eventId=event_id).execute().get("hangoutLink"):
+            body.update(_event_body(meet=True))
+        if not body:
+            return "nothing to change: pass at least one field"
+        r = cal.events().patch(calendarId=calendar_id, eventId=event_id, body=body, conferenceDataVersion=1,
+                               sendUpdates=_send_updates(send_updates)).execute()
+        return json.dumps(_event_out(r), ensure_ascii=False)
+    except Exception as e:
+        return _err(e)
+
+
+@tool
+def calendar_event_delete(event_id: str, calendar_id: str = "primary", send_updates: str = "none") -> str:
+    """Delete an event. With send_updates other than "none", attendees are emailed a cancellation, which is a send."""
+    try:
+        _calendar_write().events().delete(calendarId=calendar_id, eventId=event_id,
+                                          sendUpdates=_send_updates(send_updates)).execute()
+        return f"deleted event {event_id} from {calendar_id}"
+    except Exception as e:
+        return _err(e)
+
+
 # ----------------------------------------------------------------- Gmail (drafts; send only an existing draft)
 # Raw messages above this size go up as a media upload instead of inline `raw`.
 _INLINE_RAW_LIMIT = 4_000_000
@@ -760,13 +931,17 @@ def _doctor(ident: auth.Identity) -> int:
         token = _current.set(ident)
         try:
             print(f"authorized as: {auth.whoami(ident)}")
-            for name, ver in (("docs", "v1"), ("sheets", "v4"), ("gmail", "v1"), ("slides", "v1")):
+            for name, ver in (("docs", "v1"), ("sheets", "v4"), ("gmail", "v1"), ("slides", "v1"), ("calendar", "v3")):
                 build(name, ver, credentials=auth.load_credentials(ident), cache_discovery=False)
                 print(f"api {name} {ver}: reachable")
             if auth.GMAIL_COMPOSE in granted:
                 # A real call: proves the Gmail API is enabled in the OAuth client's project.
                 prof = _gmail().users().getProfile(userId="me").execute()
                 print(f"gmail mailbox: {prof.get('emailAddress')}")
+            if any(s in granted for s in auth.CALENDAR_LIST_ANY):
+                # Same for the Calendar API.
+                n = len(_svc("calendar", "v3").calendarList().list().execute().get("items", []))
+                print(f"calendars:     {n} visible")
         except Exception as e:
             ok = False
             print(f"PROBLEM: {_err(e)}")

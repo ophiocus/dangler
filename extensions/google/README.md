@@ -3,7 +3,8 @@
 Self-owned MCP server giving Claude Code **full read/write on Google Docs and
 Google Sheets**, **Google Drive** (search, metadata, export, shared drives; folders,
 uploads with conversion, moves and renames for an account granted Drive write),
-**Google Slides** (create, outline, batchUpdate) and
+**Google Slides** (create, outline, batchUpdate),
+**Google Calendar** (calendars; list, read, create, update, delete events, with Meet links) and
 **Gmail drafts** (create, replace, read back, delete, and send a checked draft on your word) — so files
 are edited **in place** (same id, same URL, revision history intact) instead of
 recreated to iterate, and drafts carry exactly the links they were given.
@@ -25,14 +26,20 @@ stored as raw RFC 822, so nothing rewrites it.
 - **Our code:** `src/gws_mcp/` (`auth.py`, `server.py`, `gmail.py`).
 - **Dependencies (5, all vendor-official):** Anthropic's `mcp` SDK; Google's
   `google-api-python-client`, `google-auth`, `google-auth-oauthlib`,
-  `google-auth-httplib2`. Nothing else runs with your token.
+  `google-auth-httplib2`. Nothing else runs with your token. On Windows also
+  `tzdata` (the IANA zone database, data only), because Python's `zoneinfo` has
+  none there and the Calendar tools read times in a named zone.
 - **Identity:** your own OAuth *Desktop* client from your own GCP project.
   Consent is granted to *you*, not to any vendor.
 - **Scopes (minimum for the job, set per identity).** The default identity asks for
   `documents`, `spreadsheets`, `drive.readonly`, `gmail.compose`, `gmail.readonly` —
-  no Drive write. `drive` (or `drive.file`) and `presentations` are granted only to an
-  identity whose `scopes` name them; the Drive write and Slides tools refuse, before
-  calling Google, for an identity without them.
+  no Drive write. `drive` (or `drive.file`), `presentations` and the calendar scopes are
+  granted only to an identity whose `scopes` name them; the Drive write, Slides and
+  Calendar tools refuse, before calling Google, for an identity without them.
+  - Calendar: `calendar.events` reads and writes events on every calendar the account
+    can use; `calendar.calendarlist.readonly` lists those calendars. (`calendar` covers
+    both and also calendar settings and sharing, which no tool here needs;
+    `calendar.readonly` / `calendar.events.readonly` read only.)
   - `gmail.compose` creates, replaces, reads, deletes and sends drafts. The
     server sends only an existing draft (`gmail_draft_send`), never a message
     composed in the same call, so what goes out is what was checked.
@@ -56,11 +63,12 @@ personal account, so:
 
 1. https://console.cloud.google.com/projectcreate → project (e.g. `carlos-mcp`).
 2. Enable **Google Docs API**, **Google Sheets API**, **Google Drive API**,
-   **Gmail API**, **Google Slides API**
-   (`…/apis/library/{docs,sheets,drive,gmail,slides}.googleapis.com?project=<id>`).
+   **Gmail API**, **Google Slides API**, **Google Calendar API**
+   (`…/apis/library/{docs,sheets,drive,gmail,slides,calendar-json}.googleapis.com?project=<id>`;
+   Calendar's service name is `calendar-json`).
    A disabled API shows up as `Google API error 403: <API> has not
-   been used in project …` (`gws-mcp doctor` fails on its mailbox check for Gmail;
-   the Slides tools answer it on their first call).
+   been used in project …` (`gws-mcp doctor` fails on its mailbox check for Gmail
+   and its calendar check for Calendar; the Slides tools answer it on their first call).
 3. https://console.cloud.google.com/auth/overview → *Get started*: External,
    your email as support/contact, tick the User Data Policy box, Create.
 4. `…/auth/audience` → *Test users* → add each account that will sign in.
@@ -127,7 +135,7 @@ directly — the point of the fleet is that one registration fronts everything:
 [servers.google]
 command = "uv"
 args = ["run", "--directory", "<repo>/extensions/google", "gws-mcp"]
-identity = "your Google account (plus any in ~/.gcp/gws-accounts.toml, per call) — Docs, Sheets, Slides, Drive, Gmail drafts + send a draft"
+identity = "your Google account (plus any in ~/.gcp/gws-accounts.toml, per call) — Docs, Sheets, Slides, Drive, Calendar, Gmail drafts + send a draft"
 setup_hint = "OAuth desktop client at ~/.gcp/client_secret.json, then `uv run --directory <repo>/extensions/google gws-mcp auth`"
 ```
 
@@ -148,6 +156,7 @@ A process's own identity, `default`, comes from its env:
 | `GWS_MCP_DEFAULT_FROM` | From for every draft that names no `sender`, e.g. `Oído en Vivo <info@oidoenvivo.com>` |
 | `GWS_MCP_LOGIN_HINT` | account the consent screen opens on, so `auth` lands in the right Google account |
 | `GWS_MCP_ACCOUNTS` | the accounts file (default `~/.gcp/gws-accounts.toml`) |
+| `GWS_MCP_TIME_ZONE` | IANA zone for Calendar times given without an offset (default `America/Bogota`); one per server, every account |
 
 ### Several accounts
 
@@ -257,6 +266,34 @@ lists the identities.
 Every Drive call passes `supportsAllDrives`, so shared-drive ids work wherever a
 file or folder id does. There is no delete or share tool.
 
+### Calendar
+
+Read: `calendar.events` or a read-only calendar scope. Write: `calendar.events` (or
+`calendar`). Listing calendars: `calendar.calendarlist.readonly` (or `calendar`,
+`calendar.readonly`).
+
+| Tool | Does |
+|---|---|
+| `calendar_list` | the calendars the account can see: `id` (what the event tools take; `primary` is the account's own), `summary`, `primary`, `accessRole`, `timeZone` |
+| `calendar_events` | events in start order, recurring ones expanded; `time_min` (default now), `time_max`, `query` free text, `max_results` |
+| `calendar_event_get` | one event |
+| `calendar_event_create` | `summary`, `start`, `end`, `calendar_id`, `description`, `location`, `attendees` (addresses), `meet` (adds a Google Meet link), `send_updates` |
+| `calendar_event_update` | patches only the fields given (same id); `attendees` replaces the list; `meet` adds a link if there is none |
+| `calendar_event_delete` | deletes an event |
+
+Events come back as `{id, status, summary, start, end, location, description,
+meet, htmlLink, attendees}`, where `meet` is the Meet link.
+
+Times are ISO 8601. One without an offset (`2026-12-01T15:00`) is read in
+`time_zone`: the call's argument, else `GWS_MCP_TIME_ZONE`, else
+`America/Bogota`. A bare date (`2026-12-01`) makes an all-day event, whose end
+date is exclusive (a one-day event on the 1st ends on the 2nd).
+
+`send_updates` is `none` by default, so adding attendees emails nobody. `all` or
+`externalOnly` sends the invitations, updates or cancellations, and that is a
+send: it follows the same rule as `gmail_draft_send`, the owner's word (or the
+project's own sending gate).
+
 Agent rule: read with `docs_outline`/`sheets_read`/`slides_get` first, then edit by index,
 A1 range or objectId. Escape hatches (`*_batch_update`) take raw Google API request lists.
 
@@ -323,5 +360,6 @@ src/gws_mcp/gmail.py     draft MIME building and reading (pure, no network)
 tests/test_gmail.py      offline MIME tests
 tests/test_services.py   offline: clients follow each identity's token file
 tests/test_accounts.py   offline: accounts file, `account` on every tool, scope guards, upload conversion
+tests/test_calendar.py   offline: Calendar times and zones, event bodies, Meet request, scope guards
 tests/smoke.py           live stdio smoke test
 ```

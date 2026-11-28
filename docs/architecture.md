@@ -184,7 +184,7 @@ the Rust ones.
 | --- | --- | --- | --- |
 | `extensions/cloudflare` | `dangler-cloudflare` | Rust | The Cloudflare v4 API: zones, DNS, cache purge, Origin CA certificates, plus a `raw_api` escape hatch. Replaces the vendor plugin's arbitrary-JS `execute` with a named surface behind one scoped token |
 | `extensions/godaddy` | `dangler-godaddy` | Rust | GoDaddy domains, DNS and subscriptions, plus a `raw_api` escape hatch for the long tail |
-| `extensions/google` | `gws-mcp` | Python, run by `uv` | Google Docs, Sheets and Slides read/write, Drive read (folders, uploads with conversion, moves for an account granted Drive write), and Gmail drafts (create, replace, read back, delete, send an existing draft), for several Google accounts picked per call, on your own OAuth desktop client |
+| `extensions/google` | `gws-mcp` | Python, run by `uv` | Google Docs, Sheets and Slides read/write, Drive read (folders, uploads with conversion, moves for an account granted Drive write), Calendar (calendars and events, with Meet links), and Gmail drafts (create, replace, read back, delete, send an existing draft), for several Google accounts picked per call, on your own OAuth desktop client |
 | `extensions/ytdl` | `dangler-ytdl` | Rust | A bundled yt-dlp / ffmpeg / deno toolkit: local video, MP3 and transcript capture |
 | `extensions/comfy` | `comfy-mcp` | Python, run by `uv` | The AIProd image gateway: generated images from the one local ComfyUI service, identical tools on the GPU seat and on remote seats |
 | `extensions/myevery` | — (hosted, `url`) | none — a name tag only | The myevery bus; the folder exists so the wrapper carries its `SKILL.md` like every other entry |
