@@ -162,9 +162,9 @@ pub async fn authorize(
     // rmcp discovers from the MCP endpoint itself (RFC 9728: the WWW-Authenticate
     // pointer, then the .well-known paths, the root form included) and checks the
     // resource the metadata names against it, so the endpoint is the right base.
-    // Benchpress publishes its metadata only at the root and names `/api/mcp`
-    // as the resource: discovery against the issuer fails that check
-    // ("resource mismatch", 2026-12-04). The issuer stays the fallback for
+    // A server that publishes its metadata only at the root and names its MCP
+    // path as the resource fails that check when discovery runs against the
+    // issuer ("resource mismatch", 2026-12-04). The issuer stays the fallback for
     // servers that worked that way before.
     let (state, base) =
         match start(url, scopes, &redirect).await {
