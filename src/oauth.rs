@@ -36,6 +36,23 @@ const CLIENT_NAME: &str = "dangler-mcp";
 struct Stored {
     client_id: String,
     token: serde_json::Value,
+    /// The URL discovery ran against when the grant was made (see [`start`]); a
+    /// refresh discovers against the same one. Absent in grants made before
+    /// 2026-12-04, which used the issuer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    base: Option<String>,
+}
+
+/// Start an authorization against `base`: discovery, dynamic registration, PKCE.
+async fn start(base: &str, scopes: &[&str], redirect: &str) -> Result<OAuthState> {
+    let mut state = OAuthState::new(base, None)
+        .await
+        .map_err(|e| anyhow!("OAuth discovery at {base}: {e}"))?;
+    state
+        .start_authorization(scopes, redirect, Some(CLIENT_NAME))
+        .await
+        .map_err(|e| anyhow!("registering dangler at {base}: {e}"))?;
+    Ok(state)
 }
 
 /// `~/.dangler/oauth/<server>.json`.
@@ -67,8 +84,11 @@ pub async fn client(
     let token = serde_json::from_value(stored.token)
         .with_context(|| format!("stored token for '{server}' is not an OAuth token response"))?;
 
-    let issuer = authorization_server(url).await?;
-    let mut state = OAuthState::new(&issuer, None)
+    let base = match stored.base {
+        Some(b) => b,
+        None => authorization_server(url).await?,
+    };
+    let mut state = OAuthState::new(&base, None)
         .await
         .map_err(|e| anyhow!("OAuth discovery for '{server}': {e}"))?;
     state
@@ -139,15 +159,29 @@ pub async fn authorize(
     on_url: impl FnOnce(&str),
 ) -> Result<()> {
     let redirect = format!("http://127.0.0.1:{CALLBACK_PORT}/callback");
-    let issuer = authorization_server(url).await?;
-    eprintln!("authorization server for '{server}': {issuer}");
-    let mut state = OAuthState::new(&issuer, None)
-        .await
-        .map_err(|e| anyhow!("OAuth discovery for '{server}': {e}"))?;
-    state
-        .start_authorization(scopes, &redirect, Some(CLIENT_NAME))
-        .await
-        .map_err(|e| anyhow!("registering dangler with '{server}': {e}"))?;
+    // rmcp discovers from the MCP endpoint itself (RFC 9728: the WWW-Authenticate
+    // pointer, then the .well-known paths, the root form included) and checks the
+    // resource the metadata names against it, so the endpoint is the right base.
+    // Benchpress publishes its metadata only at the root and names `/api/mcp`
+    // as the resource: discovery against the issuer fails that check
+    // ("resource mismatch", 2026-12-04). The issuer stays the fallback for
+    // servers that worked that way before.
+    let (state, base) =
+        match start(url, scopes, &redirect).await {
+            Ok(state) => (state, url.to_string()),
+            Err(at_resource) => {
+                let issuer = authorization_server(url).await?;
+                eprintln!(
+                    "discovery at the endpoint failed ({at_resource:#}); trying the issuer {issuer}"
+                );
+                let state = start(&issuer, scopes, &redirect).await.map_err(|at_issuer| {
+                anyhow!("registering dangler with '{server}': {at_resource:#}; then {at_issuer:#}")
+            })?;
+                (state, issuer)
+            }
+        };
+    let mut state = state;
+    eprintln!("authorization for '{server}' discovered at {base}");
 
     let auth_url = match &state {
         OAuthState::Session(session) => session.get_authorization_url().to_string(),
@@ -175,6 +209,7 @@ pub async fn authorize(
         serde_json::to_vec_pretty(&Stored {
             client_id,
             token: serde_json::to_value(token)?,
+            base: Some(base),
         })?,
     )?;
     restrict(path);
@@ -300,9 +335,7 @@ pub async fn revoke(url: &str, path: &std::path::Path) -> Result<Revoked> {
         (Some(t), _) => (t, "refresh_token"),
         (None, Some(t)) => (t, "access_token"),
         (None, None) => {
-            return Ok(Revoked::Refused(
-                "the stored grant holds no token".into(),
-            ));
+            return Ok(Revoked::Refused("the stored grant holds no token".into()));
         }
     };
     let body = format!(
