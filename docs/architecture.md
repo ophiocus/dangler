@@ -32,6 +32,16 @@ Two ways to authenticate, both by reference:
   says yes (`dangler auth <server>`, consent in their own browser, loopback redirect on
   port 8899). A session never mints an authorization code for itself.
 
+**The grant file is rmcp's credential store (2026-12-05).** `oauth.rs` implements rmcp's
+`CredentialStore` over the grant file, which records when the provider issued the token
+(`received_at`). rmcp reads it before each request, refreshes an access token past its
+`expires_in`, and writes the refreshed one back, so the file on disk is always the latest
+grant and a provider that rotates refresh tokens cannot strand it. The earlier restore
+through `OAuthState::set_credentials` stamped every restored token as issued *now*: a
+one-hour token restored the next morning was sent as fresh and the server answered 401.
+Discovery starts at the MCP endpoint (rmcp follows RFC 9728 itself) and falls back to the
+issuer; the grant records which one worked (`base`).
+
 An HTTP server has no process, so nothing is spawned, nothing is reaped, and `status` is
 warm as soon as its schemas are cached. Everything above it — `load_server`,
 `search_tools`, `call_tool`, `identity`, `setup_hint` — behaves identically, which is the

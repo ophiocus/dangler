@@ -219,6 +219,7 @@ name = "dangler"
 version = "0.3.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "reqwest 0.13.5",
  "rmcp",
  "serde",

@@ -14,6 +14,8 @@ members = ["extensions/cloudflare", "extensions/godaddy", "extensions/ytdl"]
 
 [dependencies]
 anyhow = "1.0.104"
+# rmcp's CredentialStore is an async_trait; dangler implements it to keep OAuth grants on disk.
+async-trait = "0.1.89"
 rmcp = { version = "2.2.0", features = ["server", "client", "macros", "transport-io", "transport-child-process",
     "transport-streamable-http-client-reqwest", "auth", "schemars"] }
 # pinned to the version rmcp's StreamableHttpClient impl is written against:

@@ -19,7 +19,10 @@ use std::net::TcpListener;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, anyhow, bail};
-use rmcp::transport::auth::{AuthClient, OAuthState};
+use rmcp::transport::auth::{
+    AuthClient, AuthError, AuthorizationManager, CredentialStore, OAuthState, OAuthTokenResponse,
+    StoredCredentials,
+};
 use serde::{Deserialize, Serialize};
 
 /// The loopback port the authorization code comes back on. Registered with the
@@ -41,6 +44,119 @@ struct Stored {
     /// 2026-12-04, which used the issuer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     base: Option<String>,
+    /// When the provider issued `token` (seconds since the epoch), so an expired
+    /// access token is refreshed instead of sent. Grants written before
+    /// 2026-12-05 lack it; the file's modification time stands in for them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    received_at: Option<u64>,
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or_default()
+}
+
+/// The grant file as rmcp's credential store. rmcp reads it before each request,
+/// refreshes an access token that has expired (by `received_at` + `expires_in`)
+/// and saves the refreshed one back here, so the grant on disk is always the
+/// latest: a provider that rotates refresh tokens does not strand it.
+///
+/// Why a store and not `OAuthState::set_credentials`: that call stamps the
+/// restored token as received *now*, so a token issued an hour ago passes as
+/// fresh, is sent, and the server answers 401 ("Auth required", 2026-12-05 on a
+/// provider with one-hour access tokens).
+struct GrantFile {
+    path: PathBuf,
+}
+
+impl GrantFile {
+    fn read(&self) -> std::result::Result<Option<Stored>, AuthError> {
+        let raw = match std::fs::read_to_string(&self.path) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(AuthError::InternalError(format!(
+                    "reading {}: {e}",
+                    self.path.display()
+                )));
+            }
+        };
+        let mut stored: Stored = serde_json::from_str(&raw).map_err(|e| {
+            AuthError::InternalError(format!("parsing {}: {e}", self.path.display()))
+        })?;
+        if stored.received_at.is_none() {
+            stored.received_at = std::fs::metadata(&self.path)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs());
+        }
+        Ok(Some(stored))
+    }
+
+    fn write(&self, stored: &Stored) -> std::result::Result<(), AuthError> {
+        let io = |e: std::io::Error| {
+            AuthError::InternalError(format!("writing {}: {e}", self.path.display()))
+        };
+        if let Some(dir) = self.path.parent() {
+            std::fs::create_dir_all(dir).map_err(io)?;
+        }
+        let bytes = serde_json::to_vec_pretty(stored)
+            .map_err(|e| AuthError::InternalError(e.to_string()))?;
+        // Write beside, then rename over: a crash mid-write never leaves half a grant.
+        let tmp = self.path.with_extension("json.tmp");
+        std::fs::write(&tmp, bytes).map_err(io)?;
+        std::fs::rename(&tmp, &self.path).map_err(io)?;
+        restrict(&self.path);
+        Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl CredentialStore for GrantFile {
+    async fn load(&self) -> std::result::Result<Option<StoredCredentials>, AuthError> {
+        let Some(stored) = self.read()? else {
+            return Ok(None);
+        };
+        // The token response's own `scope`, space-separated (RFC 6749 §5.1).
+        let scopes: Vec<String> = stored
+            .token
+            .get("scope")
+            .and_then(|v| v.as_str())
+            .map(|s| s.split_whitespace().map(str::to_string).collect())
+            .unwrap_or_default();
+        let token: OAuthTokenResponse = serde_json::from_value(stored.token).map_err(|e| {
+            AuthError::InternalError(format!("stored token is not an OAuth token response: {e}"))
+        })?;
+        Ok(Some(StoredCredentials::new(
+            stored.client_id,
+            Some(token),
+            scopes,
+            stored.received_at,
+        )))
+    }
+
+    async fn save(&self, credentials: StoredCredentials) -> std::result::Result<(), AuthError> {
+        let base = self.read()?.and_then(|s| s.base);
+        let Some(token) = credentials.token_response else {
+            return Ok(());
+        };
+        self.write(&Stored {
+            client_id: credentials.client_id,
+            token: serde_json::to_value(token)
+                .map_err(|e| AuthError::InternalError(e.to_string()))?,
+            base,
+            received_at: credentials.token_received_at.or_else(|| Some(now_secs())),
+        })
+    }
+
+    /// rmcp clears a grant the server has rejected for good. The file stays, so
+    /// `dangler auth` can replace it and `dangler hat revoke` can still revoke it.
+    async fn clear(&self) -> std::result::Result<(), AuthError> {
+        Ok(())
+    }
 }
 
 /// Start an authorization against `base`: discovery, dynamic registration, PKCE.
@@ -77,27 +193,28 @@ pub async fn client(
     url: &str,
     path: &std::path::Path,
 ) -> Result<AuthClient<reqwest::Client>> {
-    let raw = std::fs::read_to_string(path)
-        .map_err(|_| anyhow!("'{server}' has no OAuth grant yet — run: dangler auth {server}"))?;
-    let stored: Stored =
-        serde_json::from_str(&raw).with_context(|| format!("parsing {}", path.display()))?;
-    let token = serde_json::from_value(stored.token)
-        .with_context(|| format!("stored token for '{server}' is not an OAuth token response"))?;
-
+    let store = GrantFile {
+        path: path.to_path_buf(),
+    };
+    let stored = store
+        .read()
+        .map_err(|e| anyhow!("{e}"))?
+        .ok_or_else(|| anyhow!("'{server}' has no OAuth grant yet — run: dangler auth {server}"))?;
     let base = match stored.base {
         Some(b) => b,
         None => authorization_server(url).await?,
     };
-    let mut state = OAuthState::new(&base, None)
+    let mut manager = AuthorizationManager::new(base.as_str())
         .await
         .map_err(|e| anyhow!("OAuth discovery for '{server}': {e}"))?;
-    state
-        .set_credentials(&stored.client_id, token)
+    manager.set_credential_store(store);
+    if !manager
+        .initialize_from_store()
         .await
-        .map_err(|e| anyhow!("restoring the '{server}' grant: {e}"))?;
-    let manager = state.into_authorization_manager().ok_or_else(|| {
-        anyhow!("'{server}': stored grant did not restore into an authorized state")
-    })?;
+        .map_err(|e| anyhow!("restoring the '{server}' grant: {e}"))?
+    {
+        bail!("'{server}': the stored grant holds no token — run: dangler auth {server}");
+    }
     Ok(AuthClient::new(reqwest::Client::default(), manager))
 }
 
@@ -210,6 +327,7 @@ pub async fn authorize(
             client_id,
             token: serde_json::to_value(token)?,
             base: Some(base),
+            received_at: Some(now_secs()),
         })?,
     )?;
     restrict(path);
@@ -390,6 +508,56 @@ mod tests {
         assert_eq!(form_encode("a.b-c_d~e"), "a.b-c_d~e");
         assert_eq!(form_encode("1//0g+x=y&z"), "1%2F%2F0g%2Bx%3Dy%26z");
         assert_eq!(form_encode("dangler mcp"), "dangler%20mcp");
+    }
+
+    const TOKEN: &str = r#"{"access_token":"a1","token_type":"bearer","expires_in":3600,"refresh_token":"r1","scope":"read app:write"}"#;
+
+    #[tokio::test]
+    async fn the_grant_file_keeps_when_a_token_was_issued() {
+        let dir = std::env::temp_dir().join(format!("dangler-grant-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("g.json");
+        // A grant written before `received_at` existed: the file's time stands in.
+        std::fs::write(
+            &path,
+            format!(r#"{{"client_id":"c1","token":{TOKEN},"base":"https://x.example/mcp"}}"#),
+        )
+        .unwrap();
+        let store = GrantFile { path: path.clone() };
+        let creds = store.load().await.unwrap().unwrap();
+        let mtime = std::fs::metadata(&path)
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        assert_eq!(creds.token_received_at, Some(mtime));
+        assert_eq!(creds.client_id, "c1");
+        assert_eq!(creds.granted_scopes, ["read", "app:write"]);
+
+        // A refresh rmcp saves keeps the base and records when the new token came.
+        let refreshed: OAuthTokenResponse =
+            serde_json::from_str(&TOKEN.replace("a1", "a2")).unwrap();
+        store
+            .save(StoredCredentials::new(
+                "c1".into(),
+                Some(refreshed),
+                vec![],
+                Some(1_800_000_000),
+            ))
+            .await
+            .unwrap();
+        let back: Stored = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(back.base.as_deref(), Some("https://x.example/mcp"));
+        assert_eq!(back.received_at, Some(1_800_000_000));
+        assert_eq!(back.token["access_token"], "a2");
+        assert!(!path.with_extension("json.tmp").exists());
+
+        // clear() leaves the file for `dangler auth` and `hat revoke`.
+        store.clear().await.unwrap();
+        assert!(path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
