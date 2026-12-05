@@ -136,6 +136,20 @@ are ever overwritten, so your own skills are safe.
 dangler skills  # install/refresh every entry's skill, print the table, exit 1 if any entry is disabled
 ```
 
+**Work accounts wear a hat.** A `[hats.<name>]` block gives a client job its own
+tokens (`state_dir`), consent browser, files folder and project folders (`scope`);
+entries join with `hat = "<name>"`, local tools that act as no account with
+`neutral = true`. A session wears the hat whose scope holds its project
+(`CLAUDE_PROJECT_DIR`) and is served only that hat's entries plus neutral ones,
+so work and personal accounts never mix, even on a wrong call. See
+[docs/hats.md](docs/hats.md).
+
+```bash
+dangler hats --project D:/Work     # which hat a folder wears, and every hat's entries
+dangler auth work-tracker --open   # consent in the hat's browser profile
+dangler hat revoke work            # contract end: what would happen; add --yes to do it
+```
+
 ## How it works
 
 ```

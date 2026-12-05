@@ -72,6 +72,62 @@ class AccountsFile(unittest.TestCase):
             auth.parse_accounts("[accounts.default]\ntoken = 't'\n")
 
 
+HATTED = """
+[accounts.mail]
+token = "{dir}/mail-token.json"
+
+[accounts.work]
+token = "{dir}/work-token.json"
+hat = "acme"
+"""
+
+
+class Hats(AccountsFile):
+    """A tool call reaches only the accounts of the server's own hat; the CLI reaches all."""
+
+    def hat(self, name):
+        p = mock.patch.object(auth, "SERVER_HAT", name)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_a_personal_server_cannot_reach_a_work_account(self):
+        self.write(HATTED)
+        self.hat("personal")
+        self.assertEqual(auth.resolve_for_call("mail").name, "mail")
+        with self.assertRaisesRegex(RuntimeError, "wears the acme hat and this server the personal hat"):
+            auth.resolve_for_call("work")
+        self.assertEqual(sorted(auth.accounts_for_call()), ["default", "mail"])
+        self.assertEqual(auth.resolve("work").name, "work", "the operator's CLI still reaches it")
+
+    def test_a_work_server_cannot_reach_a_personal_account(self):
+        self.write(HATTED)
+        self.hat("acme")
+        self.assertEqual(auth.resolve_for_call("work").name, "work")
+        with self.assertRaisesRegex(RuntimeError, "wears the personal hat and this server the acme hat"):
+            auth.resolve_for_call("mail")
+        self.assertEqual(sorted(auth.accounts_for_call()), ["default", "work"])
+        self.assertIs(auth.resolve_for_call(None), auth.DEFAULT, "its own identity is always its hat's")
+
+    def test_a_tool_call_names_the_refusal_instead_of_crashing(self):
+        self.write(HATTED)
+        self.hat("personal")
+        out = server.drive_get("id", account="work")
+        self.assertIn("wears the acme hat", out)
+
+    def test_files_stay_in_the_hats_folder(self):
+        root = Path(self.dir.name, "inbound")
+        root.mkdir()
+        with mock.patch.object(auth, "FILES_DIR", str(root)):
+            self.assertEqual(auth.output_path("doc.pdf"), (root / "doc.pdf").resolve())
+            self.assertEqual(auth.output_path(str(root / "a" / "b.csv")), (root / "a" / "b.csv").resolve())
+            with self.assertRaisesRegex(RuntimeError, "outside it"):
+                auth.output_path(str(Path(self.dir.name, "elsewhere.pdf")))
+            with self.assertRaisesRegex(RuntimeError, "outside it"):
+                auth.output_path("../escape.pdf")
+        with mock.patch.object(auth, "FILES_DIR", None):
+            self.assertEqual(auth.output_path("~/x.pdf"), Path("~/x.pdf").expanduser())
+
+
 class ToolsTakeAnAccount(unittest.TestCase):
     def test_every_tool_but_accounts_has_an_optional_account_argument(self):
         tools = asyncio.run(server.mcp.list_tools())

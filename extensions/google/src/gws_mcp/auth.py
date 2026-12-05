@@ -22,6 +22,13 @@ Design rules
   dead-callback problem cannot happen. Tools fail fast with a clear message if
   no token exists.
 - Secrets never printed. Token file is per-machine, chmod 600 where supported.
+- Hats (dangler's work accounts). dangler tells each child the hat it wears in DANGLER_HAT
+  (`personal` for an entry without one). An account in the accounts file may carry
+  `hat = "<name>"`; a tool call may only use an account of the server's own hat, so a work
+  account is unreachable from a personal server and the reverse. The CLI (`auth`, `doctor`,
+  `revoke`) is the operator's and reaches every account. A hat entry's env identity keeps its
+  token under the hat's folder (DANGLER_HAT_DIR) and opens consent on DANGLER_LOGIN_HINT,
+  unless GWS_MCP_TOKEN / GWS_MCP_LOGIN_HINT say otherwise.
 """
 from __future__ import annotations
 
@@ -69,6 +76,17 @@ DEFAULT_ACCOUNT = "default"
 DEFAULT_DIR = Path(os.environ.get("GWS_MCP_DIR", str(Path.home() / ".gcp")))
 ACCOUNTS_FILE = Path(os.environ.get("GWS_MCP_ACCOUNTS", str(DEFAULT_DIR / "gws-accounts.toml"))).expanduser()
 
+PERSONAL = "personal"
+# The hat this server wears, as dangler says; run outside dangler, the personal hat.
+SERVER_HAT = os.environ.get("DANGLER_HAT", "").strip() or PERSONAL
+_HAT_DIR = os.environ.get("DANGLER_HAT_DIR", "").strip()
+# A hat entry keeps its env identity's token in the hat's folder, so deleting that folder
+# (dangler hat revoke) removes it; a personal entry keeps ~/.gcp as before.
+_DEFAULT_TOKEN = (str(Path(_HAT_DIR) / "google" / "gws-mcp-token.json")
+                  if SERVER_HAT != PERSONAL and _HAT_DIR else str(DEFAULT_DIR / "gws-mcp-token.json"))
+# Where this server may write local files (drive_export); unset: anywhere, as before.
+FILES_DIR = os.environ.get("DANGLER_FILES_DIR", "").strip() or None
+
 
 def scope_list(value: str | list[str] | None) -> list[str]:
     """Short names ("gmail.compose") or full URLs, comma-separated or a list, to full scope URLs."""
@@ -84,6 +102,7 @@ class Identity:
     scopes: tuple[str, ...]
     default_from: str | None = None
     login_hint: str | None = None
+    hat: str = PERSONAL
 
 
 def _path(p: str) -> Path:
@@ -95,10 +114,12 @@ def _path(p: str) -> Path:
 DEFAULT = Identity(
     name=DEFAULT_ACCOUNT,
     client_secret=_path(os.environ.get("GWS_MCP_CLIENT_SECRET", str(DEFAULT_DIR / "client_secret.json"))),
-    token_file=_path(os.environ.get("GWS_MCP_TOKEN", str(DEFAULT_DIR / "gws-mcp-token.json"))),
+    token_file=_path(os.environ.get("GWS_MCP_TOKEN", _DEFAULT_TOKEN)),
     scopes=tuple(scope_list(os.environ.get("GWS_MCP_SCOPES")) or ALL_SCOPES),
     default_from=os.environ.get("GWS_MCP_DEFAULT_FROM", "").strip() or None,
-    login_hint=os.environ.get("GWS_MCP_LOGIN_HINT", "").strip() or None,
+    login_hint=(os.environ.get("GWS_MCP_LOGIN_HINT", "").strip()
+                or os.environ.get("DANGLER_LOGIN_HINT", "").strip() or None),
+    hat=SERVER_HAT,
 )
 
 _accounts: dict[str, Identity] = {}
@@ -120,6 +141,7 @@ def parse_accounts(text: str, source: str = "accounts file") -> dict[str, Identi
             scopes=tuple(scope_list(t.get("scopes")) or ALL_SCOPES),
             default_from=(t.get("default_from") or "").strip() or None,
             login_hint=(t.get("login_hint") or "").strip() or None,
+            hat=(t.get("hat") or "").strip() or PERSONAL,
         )
     return out
 
@@ -147,6 +169,35 @@ def resolve(account: str | None) -> Identity:
         raise RuntimeError(f"unknown account '{account}'; this server has: {', '.join(sorted(known))} "
                            f"(more are added in {ACCOUNTS_FILE})")
     return known[account]
+
+
+def accounts_for_call() -> dict[str, Identity]:
+    """The identities a tool call may use: this server's own and the accounts of its hat."""
+    return {n: i for n, i in accounts().items() if n == DEFAULT_ACCOUNT or i.hat == SERVER_HAT}
+
+
+def resolve_for_call(account: str | None) -> Identity:
+    """`resolve` for a tool call: an account of another hat is refused, and named as unknown
+    would be, so a session cannot reach a work account from a personal server or the reverse."""
+    ident = resolve(account)
+    if ident is not DEFAULT and ident.hat != SERVER_HAT:
+        raise RuntimeError(f"account '{account}' wears the {ident.hat} hat and this server the {SERVER_HAT} hat; "
+                           f"work and personal accounts never mix. Use the server of the {ident.hat} hat.")
+    return ident
+
+
+def output_path(out_path: str) -> Path:
+    """Where a tool may write a local file. Under a hat with a files folder, a relative path
+    lands in it and an absolute one must lie inside it; otherwise any path, as given."""
+    p = Path(out_path).expanduser()
+    if not FILES_DIR:
+        return p
+    root = Path(FILES_DIR).expanduser().resolve()
+    target = (p if p.is_absolute() else root / p).resolve()
+    if target != root and root not in target.parents:
+        raise RuntimeError(f"this server wears the {SERVER_HAT} hat, whose files stay in {root}; "
+                           f"{target} is outside it (give a path relative to it)")
+    return target
 
 
 def _chmod600(p: Path) -> None:

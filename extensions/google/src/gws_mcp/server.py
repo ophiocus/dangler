@@ -64,7 +64,7 @@ def tool(fn):
     @functools.wraps(fn)
     def wrapper(*args, account: str | None = None, **kwargs):
         try:
-            ident = auth.resolve(account)
+            ident = auth.resolve_for_call(account)
         except Exception as e:
             return _err(e)
         token = _current.set(ident)
@@ -268,8 +268,8 @@ def drive_export(file_id: str, fmt: str, out_path: str) -> str:
         mime = _EXPORT_MIME.get(fmt.lower())
         if not mime:
             return f"unsupported fmt '{fmt}'; use one of {sorted(_EXPORT_MIME)}"
+        p = auth.output_path(out_path)
         req = _drive().files().export_media(fileId=file_id, mimeType=mime)
-        p = Path(out_path).expanduser()
         p.parent.mkdir(parents=True, exist_ok=True)
         with p.open("wb") as fh:
             dl = MediaIoBaseDownload(fh, req)
@@ -900,17 +900,19 @@ def _short(scopes) -> list[str]:
     return [s.rsplit("/", 1)[-1] for s in scopes]
 
 
-def _accounts_listing() -> list[dict[str, Any]]:
-    return [{"account": i.name, "scopes": _short(i.scopes), "default_from": i.default_from,
-             "token_present": i.token_file.exists()} for i in auth.accounts().values()]
+def _accounts_listing(idents: dict[str, auth.Identity] | None = None) -> list[dict[str, Any]]:
+    idents = auth.accounts() if idents is None else idents
+    return [{"account": i.name, "hat": i.hat, "scopes": _short(i.scopes), "default_from": i.default_from,
+             "token_present": i.token_file.exists()} for i in idents.values()]
 
 
 @mcp.tool()
 def accounts() -> str:
     """The Google identities this server serves: name (pass it as `account` to any tool; "default" is the server's
-    own), the scopes it asks for, its default From, and whether its token exists. Returns JSON."""
+    own), the hat it wears, the scopes it asks for, its default From, and whether its token exists. Only this
+    server's hat is listed: another hat's accounts are not reachable from here. Returns JSON."""
     try:
-        return json.dumps(_accounts_listing(), ensure_ascii=False)
+        return json.dumps(_accounts_listing(auth.accounts_for_call()), ensure_ascii=False)
     except Exception as e:
         return _err(e)
 

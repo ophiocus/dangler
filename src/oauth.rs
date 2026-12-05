@@ -6,7 +6,8 @@
 //! PKCE, refresh. The library does that dance; this module owns the two things
 //! it cannot: **where the tokens live** and **how the operator says yes**.
 //!
-//! Tokens go to `~/.dangler/oauth/<server>.json`, alongside the fleet config and
+//! Tokens go to `~/.dangler/oauth/<server>.json` (under the hat's `state_dir` for
+//! an entry that wears a hat, see `Config::grant_path`), alongside the fleet config and
 //! outside every repo, so the same rule as `env_file` holds: a credential is
 //! referenced, never inline, and never printed. Consent happens in the
 //! operator's browser against a loopback redirect — `dangler auth <server>` —
@@ -50,11 +51,16 @@ pub fn store_path(server: &str) -> PathBuf {
 
 /// An HTTP client that carries (and refreshes) the stored bearer.
 ///
+/// `path` is where the grant lives: [`store_path`] for a personal entry, under
+/// the hat's `state_dir` for a work entry (`Config::grant_path` decides).
 /// Fails with the exact command to run when nothing is stored yet — the same
 /// contract as a missing `env_file`: explain, name the fix, do not half-start.
-pub async fn client(server: &str, url: &str) -> Result<AuthClient<reqwest::Client>> {
-    let path = store_path(server);
-    let raw = std::fs::read_to_string(&path)
+pub async fn client(
+    server: &str,
+    url: &str,
+    path: &std::path::Path,
+) -> Result<AuthClient<reqwest::Client>> {
+    let raw = std::fs::read_to_string(path)
         .map_err(|_| anyhow!("'{server}' has no OAuth grant yet — run: dangler auth {server}"))?;
     let stored: Stored =
         serde_json::from_str(&raw).with_context(|| format!("parsing {}", path.display()))?;
@@ -122,8 +128,16 @@ async fn authorization_server(resource: &str) -> Result<String> {
 }
 
 /// The one interactive step: register, open consent in the operator's browser,
-/// catch the code on loopback, exchange it, and persist the grant.
-pub async fn authorize(server: &str, url: &str, scopes: &[&str]) -> Result<()> {
+/// catch the code on loopback, exchange it, and persist the grant at `path`.
+/// `on_url` runs once the consent URL is known (after it is printed): `dangler
+/// auth --open` uses it to start the hat's browser by path.
+pub async fn authorize(
+    server: &str,
+    url: &str,
+    scopes: &[&str],
+    path: &std::path::Path,
+    on_url: impl FnOnce(&str),
+) -> Result<()> {
     let redirect = format!("http://127.0.0.1:{CALLBACK_PORT}/callback");
     let issuer = authorization_server(url).await?;
     eprintln!("authorization server for '{server}': {issuer}");
@@ -141,6 +155,7 @@ pub async fn authorize(server: &str, url: &str, scopes: &[&str]) -> Result<()> {
     };
     println!("\nOpen this URL and approve dangler for '{server}':\n\n{auth_url}\n");
     println!("Waiting for the redirect on {redirect} …");
+    on_url(&auth_url);
 
     let (code, csrf) = wait_for_code()?;
     state
@@ -154,16 +169,15 @@ pub async fn authorize(server: &str, url: &str, scopes: &[&str]) -> Result<()> {
         .map_err(|e| anyhow!("reading the granted credentials: {e}"))?;
     let token = token.ok_or_else(|| anyhow!("'{server}' granted no token"))?;
 
-    let path = store_path(server);
     std::fs::create_dir_all(path.parent().expect("store path has a parent"))?;
     std::fs::write(
-        &path,
+        path,
         serde_json::to_vec_pretty(&Stored {
             client_id,
             token: serde_json::to_value(token)?,
         })?,
     )?;
-    restrict(&path);
+    restrict(path);
     println!(
         "granted — token stored at {} (value not shown)",
         path.display()
@@ -238,6 +252,90 @@ fn urldecode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// What `revoke` managed for one grant.
+#[derive(Debug)]
+pub enum Revoked {
+    /// The provider accepted the revocation at this endpoint.
+    At(String),
+    /// No grant is stored, so there is nothing to revoke.
+    NoGrant,
+    /// The provider publishes no revocation endpoint (or refused); the reason is
+    /// for the operator, who revokes the app in the provider's own settings.
+    Refused(String),
+}
+
+/// Revoke a stored grant at its provider (RFC 7009), refresh token first. The
+/// stored file is left in place; the caller deletes it (with the hat's folder).
+pub async fn revoke(url: &str, path: &std::path::Path) -> Result<Revoked> {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Ok(Revoked::NoGrant);
+    };
+    let stored: Stored =
+        serde_json::from_str(&raw).with_context(|| format!("parsing {}", path.display()))?;
+    let issuer = authorization_server(url).await?;
+    let base = issuer.trim_end_matches('/');
+    let mut endpoint = None;
+    for doc in [
+        "/.well-known/oauth-authorization-server",
+        "/.well-known/openid-configuration",
+    ] {
+        if let Ok(r) = reqwest::get(format!("{base}{doc}")).await
+            && r.status().is_success()
+            && let Ok(meta) = r.json::<serde_json::Value>().await
+            && let Some(e) = meta.get("revocation_endpoint").and_then(|v| v.as_str())
+        {
+            endpoint = Some(e.to_string());
+            break;
+        }
+    }
+    let Some(endpoint) = endpoint else {
+        return Ok(Revoked::Refused(format!(
+            "{issuer} publishes no revocation endpoint: remove the app in the provider's own settings"
+        )));
+    };
+    let (token, hint) = match (
+        stored.token.get("refresh_token").and_then(|v| v.as_str()),
+        stored.token.get("access_token").and_then(|v| v.as_str()),
+    ) {
+        (Some(t), _) => (t, "refresh_token"),
+        (None, Some(t)) => (t, "access_token"),
+        (None, None) => {
+            return Ok(Revoked::Refused(
+                "the stored grant holds no token".into(),
+            ));
+        }
+    };
+    let body = format!(
+        "token={}&token_type_hint={hint}&client_id={}",
+        form_encode(token),
+        form_encode(&stored.client_id)
+    );
+    let response = reqwest::Client::new()
+        .post(&endpoint)
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .body(body)
+        .send()
+        .await
+        .with_context(|| format!("posting to {endpoint}"))?;
+    Ok(if response.status().is_success() {
+        Revoked::At(endpoint)
+    } else {
+        Revoked::Refused(format!("{endpoint} answered HTTP {}", response.status()))
+    })
+}
+
+/// `application/x-www-form-urlencoded` for one value: unreserved bytes as is, the rest as `%XX`.
+fn form_encode(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
 /// Owner-only where the platform has a mode bit; a no-op on Windows, where the
 /// per-user profile directory is the boundary.
 fn restrict(path: &std::path::Path) {
@@ -248,4 +346,28 @@ fn restrict(path: &std::path::Path) {
     }
     #[cfg(not(unix))]
     let _ = path;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn form_values_are_percent_encoded() {
+        assert_eq!(form_encode("a.b-c_d~e"), "a.b-c_d~e");
+        assert_eq!(form_encode("1//0g+x=y&z"), "1%2F%2F0g%2Bx%3Dy%26z");
+        assert_eq!(form_encode("dangler mcp"), "dangler%20mcp");
+    }
+
+    #[tokio::test]
+    async fn revoking_nothing_stored_is_no_grant() {
+        let path = std::env::temp_dir().join("dangler-no-such-grant.json");
+        let _ = std::fs::remove_file(&path);
+        assert!(matches!(
+            revoke("https://mcp.example.invalid/mcp", &path)
+                .await
+                .unwrap(),
+            Revoked::NoGrant
+        ));
+    }
 }

@@ -227,6 +227,32 @@ Steps to add such an entry, none of which restarts dangler or the client:
    the account. If the file has a syntax error, `list_servers` says so in
    `config_error` and the previous fleet stays in force.
 
+### Hats: work accounts behind dangler's boundary
+
+When dangler runs this server it says which hat the entry wears in `DANGLER_HAT`
+(`personal` for an entry without one; see dangler's `docs/hats.md`). The server
+then fences accounts by hat:
+
+- An account in the accounts file may carry `hat = "<name>"`; without one it is
+  personal. A **tool call** may use only the server's own identity and the accounts
+  of its hat. Another hat's account is refused by name (`account 'x' wears the work
+  hat and this server the personal hat`), and the `accounts` tool lists only the
+  server's hat. The **CLI** (`auth`, `doctor`, `revoke`, `accounts`) is the
+  operator's and reaches every account, hat shown.
+- A hat entry's own identity keeps its token at
+  `$DANGLER_HAT_DIR/google/gws-mcp-token.json` and opens consent on
+  `DANGLER_LOGIN_HINT`, unless `GWS_MCP_TOKEN` / `GWS_MCP_LOGIN_HINT` say otherwise.
+  So `dangler hat revoke <hat>` finds it in the hat's folder.
+- With `DANGLER_FILES_DIR` set (a hat's `files_dir`), `drive_export` writes a
+  relative `out_path` inside that folder and refuses an absolute one outside it.
+
+A work account therefore gets **its own entry** (`hat = "<name>"`, the same
+`command`/`args`), never a table in the personal accounts file without a `hat`.
+Its token is minted by running `gws-mcp auth --no-browser` with the entry's env
+(`DANGLER_HAT=<name>`, `DANGLER_HAT_DIR=<state_dir>`,
+`DANGLER_LOGIN_HINT=<address>`) and approving in the browser profile of that
+account.
+
 **Re-consent needs no restart either.** The server rebuilds its Google clients
 whenever its token file changes, so after `gws-mcp auth` (a new scope, or the
 weekly re-auth of an app in Testing) the next call uses the new token. Never

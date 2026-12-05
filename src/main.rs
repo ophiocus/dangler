@@ -8,6 +8,7 @@
 
 mod config;
 mod fleet;
+mod hats;
 mod oauth;
 mod server;
 mod skills;
@@ -43,11 +44,13 @@ async fn main() -> Result<ExitCode> {
     let report = skills::sync(&mut config)?;
     if std::env::args().nth(1).as_deref() == Some("skills") {
         eprint!("{}", skills::describe(&report));
-        return Ok(if report.missing().next().is_some() {
-            ExitCode::FAILURE
-        } else {
-            ExitCode::SUCCESS
-        });
+        return Ok(
+            if report.missing().next().is_some() || !report.hat_problems.is_empty() {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            },
+        );
     }
     for o in report.missing() {
         tracing::error!(server = %o.server, reason = %o.problem.as_deref().unwrap_or(""), "disabled: no skill");
@@ -59,12 +62,24 @@ async fn main() -> Result<ExitCode> {
     if std::env::args().nth(1).as_deref() == Some("warm") {
         return Ok(warm(config, &config_path).await);
     }
-    // `dangler auth <server>`: the one step a session cannot take for the
-    // operator. Consent happens in their browser, and the grant is stored where
-    // dangler keeps credentials — never in the fleet config, never in a repo.
+    // `dangler hats [--project <dir>]`: every hat, its scope, folders and
+    // entries, and which hat a project folder wears.
+    if std::env::args().nth(1).as_deref() == Some("hats") {
+        return Ok(hats::describe(&config));
+    }
+    // `dangler hat revoke <hat> [--yes]`: contract end. Without --yes it only
+    // says what would happen.
+    if std::env::args().nth(1).as_deref() == Some("hat") {
+        return hats::command(&config).await;
+    }
+    // `dangler auth <server> [--open] [scopes…]`: the one step a session cannot
+    // take for the operator. Consent happens in their browser, and the grant is
+    // stored where dangler keeps credentials — under the entry's hat when it
+    // wears one, never in the fleet config, never in a repo. `--open` starts the
+    // hat's browser by path on the consent URL.
     if std::env::args().nth(1).as_deref() == Some("auth") {
         let Some(name) = std::env::args().nth(2) else {
-            eprintln!("usage: dangler auth <server>");
+            eprintln!("usage: dangler auth <server> [--open] [scopes…]");
             return Ok(ExitCode::FAILURE);
         };
         let spec = config
@@ -79,9 +94,36 @@ async fn main() -> Result<ExitCode> {
             eprintln!("'{name}' does not declare `auth = \"oauth\"` — it uses headers/header_file");
             return Ok(ExitCode::FAILURE);
         }
-        let scopes: Vec<String> = std::env::args().skip(3).collect();
-        let scope_refs: Vec<&str> = scopes.iter().map(String::as_str).collect();
-        oauth::authorize(&name, &url, &scope_refs).await?;
+        let rest: Vec<String> = std::env::args().skip(3).collect();
+        let open = rest.iter().any(|a| a == "--open");
+        let scope_refs: Vec<&str> = rest
+            .iter()
+            .filter(|a| *a != "--open")
+            .map(String::as_str)
+            .collect();
+        let browser = spec
+            .hat
+            .as_ref()
+            .and_then(|h| config.hats.get(h))
+            .and_then(|h| h.browser.clone());
+        let path = config.grant_path(&name);
+        oauth::authorize(&name, &url, &scope_refs, &path, |consent| {
+            if !open {
+                return;
+            }
+            match &browser {
+                Some(b) => match hats::open_in(b, consent) {
+                    Ok(()) => println!("opened in {}", hats::describe_browser(b)),
+                    Err(e) => {
+                        println!("could not open the browser ({e:#}); open the URL above yourself")
+                    }
+                },
+                None => {
+                    println!("'{name}' wears no hat with a `browser`; open the URL above yourself")
+                }
+            }
+        })
+        .await?;
         return Ok(ExitCode::SUCCESS);
     }
     serve(config, &config_path).await?;
@@ -97,6 +139,9 @@ async fn warm(config: Config, config_path: &std::path::Path) -> ExitCode {
         config_path.display()
     );
     let fleet = Fleet::new(config);
+    // The shell's project decides which hat's entries this warm may load.
+    fleet.set_project(fleet::project_from_env());
+    eprintln!("wearing the {} hat", fleet.session_hat());
     let mut failures = 0;
     for (name, result) in fleet.warm_all().await {
         match result {
@@ -125,6 +170,11 @@ async fn serve(config: Config, config_path: &std::path::Path) -> Result<()> {
     );
     // Watching: entries and credentials added later are picked up without a restart.
     let fleet = Arc::new(Fleet::watching(config, config_path));
+    // The session's project decides its hat. Claude Code names it in
+    // CLAUDE_PROJECT_DIR; a client that does not is asked for its roots on the
+    // first call (server.rs), and an unknown project is the personal hat.
+    fleet.set_project(fleet::project_from_env());
+    tracing::info!(hat = %fleet.session_hat(), "session hat");
     tokio::spawn({
         let fleet = fleet.clone();
         async move { fleet.reap_loop().await }

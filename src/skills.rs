@@ -42,6 +42,10 @@ pub struct SyncReport {
     pub outcomes: Vec<SkillOutcome>,
     pub pruned: Vec<PathBuf>,
     pub skills_dir: PathBuf,
+    /// Hats whose skill is missing or broken (hat, reason); their entries are disabled.
+    pub hat_problems: Vec<(String, String)>,
+    /// Hats whose skill installed (hat, skill name).
+    pub hat_skills: Vec<(String, String)>,
 }
 
 impl SyncReport {
@@ -236,6 +240,45 @@ pub fn sync(config: &mut Config) -> Result<SyncReport> {
         }
         report.outcomes.push(outcome);
     }
+    // Hats carry a skill too: their name tag and the rules every entry of the hat
+    // follows. A hat without a usable one disables all its entries, so the
+    // boundary is never served without the rules that explain it.
+    let mut hat_skills = BTreeMap::new();
+    let mut broken_hats = BTreeMap::new();
+    for (hat, spec) in &config.hats {
+        let result = match &spec.skill {
+            None => Err(anyhow!("hat '{hat}' has no `skill`")),
+            Some(p) => {
+                let file = if p.is_dir() {
+                    p.join("SKILL.md")
+                } else {
+                    p.clone()
+                };
+                if file.is_file() {
+                    install_file(&file, &dir)
+                } else {
+                    Err(anyhow!(
+                        "hat '{hat}': `skill` names {}, which does not exist",
+                        file.display()
+                    ))
+                }
+            }
+        };
+        match result {
+            Ok((name, installed)) => {
+                keep.insert(name.clone(), installed);
+                report.hat_skills.push((hat.clone(), name.clone()));
+                hat_skills.insert(hat.clone(), name);
+            }
+            Err(e) => {
+                tracing::error!(hat = %hat, error = %format!("{e:#}"), "hat skill missing: its entries are disabled");
+                report.hat_problems.push((hat.clone(), format!("{e:#}")));
+                broken_hats.insert(hat.clone(), format!("{e:#}"));
+            }
+        }
+    }
+    config.hat_skills = hat_skills;
+
     for o in report.missing() {
         disabled.insert(
             o.server.clone(),
@@ -244,6 +287,13 @@ pub fn sync(config: &mut Config) -> Result<SyncReport> {
                 o.problem.as_deref().unwrap_or("no skill")
             ),
         );
+    }
+    for (server, spec) in &config.servers {
+        if let Some(why) = spec.hat.as_ref().and_then(|h| broken_hats.get(h)) {
+            disabled.entry(server.clone()).or_insert_with(|| {
+                format!("disabled: its hat has no usable skill ({why}). Add the hat's SKILL.md")
+            });
+        }
     }
     for (name, reason) in &disabled {
         config.servers.remove(name);
@@ -291,15 +341,22 @@ fn install_one(
     dir: &Path,
 ) -> Result<(String, PathBuf, PathBuf)> {
     let source = resolve_source(server, spec, extensions)?;
-    let raw = std::fs::read_to_string(&source)
-        .with_context(|| format!("reading {}", source.display()))?;
+    let (name, target) = install_file(&source, dir)?;
+    tracing::debug!(server, skill = %name, "entry skill in place");
+    Ok((name, source, target))
+}
+
+/// Parse one `SKILL.md` and write its marked copy into `dir`. Returns (name, installed path).
+fn install_file(source: &Path, dir: &Path) -> Result<(String, PathBuf)> {
+    let raw =
+        std::fs::read_to_string(source).with_context(|| format!("reading {}", source.display()))?;
     let skill = parse(&raw).with_context(|| format!("{}", source.display()))?;
     let target_dir = dir.join(&skill.name);
     let target = target_dir.join("SKILL.md");
-    let text = rendered(&skill, &source);
+    let text = rendered(&skill, source);
     if let Ok(existing) = std::fs::read_to_string(&target) {
         if existing == text {
-            return Ok((skill.name, source, target));
+            return Ok((skill.name, target));
         }
         if !existing.lines().any(|l| l.starts_with(MARKER)) {
             anyhow::bail!(
@@ -311,8 +368,8 @@ fn install_one(
     std::fs::create_dir_all(&target_dir)
         .with_context(|| format!("creating {}", target_dir.display()))?;
     std::fs::write(&target, text).with_context(|| format!("writing {}", target.display()))?;
-    tracing::info!(server, skill = %skill.name, path = %target.display(), "installed skill");
-    Ok((skill.name, source, target))
+    tracing::info!(skill = %skill.name, path = %target.display(), "installed skill");
+    Ok((skill.name, target))
 }
 
 /// Human-readable report for `dangler skills` and the startup log.
@@ -332,6 +389,14 @@ pub fn describe(report: &SyncReport) -> String {
             (None, Some(p)) => out.push_str(&format!("  {}: DISABLED — {p}\n", o.server)),
             (None, None) => {}
         }
+    }
+    for (hat, name) in &report.hat_skills {
+        out.push_str(&format!("  hat {hat}: {name}\n"));
+    }
+    for (hat, why) in &report.hat_problems {
+        out.push_str(&format!(
+            "  hat {hat}: MISSING — {why}; every entry of the hat is disabled\n"
+        ));
     }
     for p in &report.pruned {
         out.push_str(&format!("  pruned {}\n", p.display()));
@@ -420,6 +485,56 @@ mod tests {
         assert_eq!(
             resolve_source("gamma", &s, None).unwrap(),
             uv.join("SKILL.md")
+        );
+    }
+
+    #[test]
+    fn a_hat_without_its_skill_disables_every_entry_it_owns() {
+        let d = scratch("hats");
+        let ext = d.join("extensions");
+        let skills = d.join("skills");
+        std::fs::create_dir_all(ext.join("mail")).unwrap();
+        std::fs::write(ext.join("mail/SKILL.md"), GOOD).unwrap();
+        let hat_skill = d.join("hat-skill");
+        std::fs::create_dir_all(&hat_skill).unwrap();
+        let fwd = |p: &Path| p.display().to_string().replace('\\', "/");
+        let toml_for = |skill_line: &str| {
+            format!(
+                "extensions_dir = \"{}\"\nskills_dir = \"{}\"\n\
+                 [hats.work]\nstate_dir = \"C:/s/w\"\nscope = [\"C:/Work\"]\n{skill_line}\n\
+                 [servers.mail]\ncommand = \"a\"\n\
+                 [servers.work-mail]\ncommand = \"a\"\nhat = \"work\"\nskill = \"{}\"\n",
+                fwd(&ext),
+                fwd(&skills),
+                fwd(&ext.join("mail/SKILL.md"))
+            )
+        };
+
+        // No hat skill: the hat's entry is disabled, the personal one is not.
+        let mut cfg: Config = toml::from_str(&toml_for("")).unwrap();
+        let report = sync(&mut cfg).unwrap();
+        assert_eq!(report.hat_problems.len(), 1);
+        assert!(cfg.servers.contains_key("mail"));
+        assert!(!cfg.servers.contains_key("work-mail"));
+        assert!(cfg.disabled["work-mail"].contains("its hat"));
+
+        // With it: installed, recorded, and not pruned as stale.
+        std::fs::write(
+            hat_skill.join("SKILL.md"),
+            "---\nname: work-hat\ndescription: Rules for the work account.\n---\nbody\n",
+        )
+        .unwrap();
+        let mut cfg: Config =
+            toml::from_str(&toml_for(&format!("skill = \"{}\"", fwd(&hat_skill)))).unwrap();
+        let report = sync(&mut cfg).unwrap();
+        assert!(report.hat_problems.is_empty());
+        assert_eq!(cfg.hat_skills["work"], "work-hat");
+        assert!(cfg.servers.contains_key("work-mail"));
+        assert!(skills.join("work-hat/SKILL.md").is_file());
+        sync(&mut cfg).unwrap();
+        assert!(
+            skills.join("work-hat/SKILL.md").is_file(),
+            "a hat skill is kept, never pruned"
         );
     }
 

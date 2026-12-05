@@ -28,7 +28,7 @@ use rmcp::transport::streamable_http_client::{
 use tokio::process::Command;
 use tokio::sync::Mutex;
 
-use crate::config::{Config, ServerSpec, Transport};
+use crate::config::{Admission, Config, ServerSpec, Transport};
 
 /// Reap a warm child after this long unused, unless configured otherwise.
 pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 600;
@@ -87,6 +87,22 @@ pub struct Fleet {
     children: Mutex<HashMap<String, Child>>,
     /// Tool schemas harvested from each server we've spawned at least once.
     cache: Mutex<HashMap<String, Vec<Tool>>>,
+    /// The session's project root and where it was read from; it decides the
+    /// hat the session wears. `None` (unknown) is the personal hat.
+    project: std::sync::RwLock<Option<(PathBuf, &'static str)>>,
+}
+
+/// The upstream session's project root, from the environment the client gave
+/// dangler: `DANGLER_PROJECT_DIR` (an explicit override), else Claude Code's
+/// `CLAUDE_PROJECT_DIR`. Returns the path and the variable it came from.
+pub fn project_from_env() -> Option<(PathBuf, &'static str)> {
+    ["DANGLER_PROJECT_DIR", "CLAUDE_PROJECT_DIR"]
+        .into_iter()
+        .find_map(|var| {
+            std::env::var_os(var)
+                .filter(|v| !v.is_empty())
+                .map(|v| (PathBuf::from(v), var))
+        })
 }
 
 /// One row of `list_servers`: a configured server and what we know about it.
@@ -104,6 +120,10 @@ pub struct ServerStatus {
     pub skill: Option<String>,
     /// Set when the entry is not served: it carries no usable skill, and this says why.
     pub disabled: Option<String>,
+    /// The hat the entry wears (`personal` when it names none; `None` for neutral tools).
+    pub hat: Option<String>,
+    /// Set when this session may not use the entry because it wears another hat.
+    pub refused: Option<String>,
 }
 
 /// One `search_tools` match: a tool on some downstream server.
@@ -155,6 +175,39 @@ impl Fleet {
             source: None,
             children: Mutex::new(HashMap::new()),
             cache: Mutex::new(cache),
+            project: std::sync::RwLock::new(None),
+        }
+    }
+
+    /// Record the session's project root (and where it was read from).
+    pub fn set_project(&self, project: Option<(PathBuf, &'static str)>) {
+        if let Some((p, from)) = &project {
+            tracing::info!(project = %p.display(), from, "session project");
+        }
+        *self.project.write().unwrap_or_else(|e| e.into_inner()) = project;
+    }
+
+    /// The session's project root and its source, if known.
+    pub fn project(&self) -> Option<(PathBuf, &'static str)> {
+        self.project
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// The hat this session wears: the hat whose scope holds its project root,
+    /// else personal. Read against the config in force, so a new hat applies at once.
+    pub fn session_hat(&self) -> String {
+        let project = self.project();
+        self.cfg()
+            .hat_for_project(project.as_ref().map(|(p, _)| p.as_path()))
+    }
+
+    /// Fail closed: the reason this session may not use `name`, if it may not.
+    fn refusal(&self, name: &str) -> Option<String> {
+        match self.cfg().admits(name, &self.session_hat()) {
+            Admission::Admitted => None,
+            Admission::OtherHat(why) => Some(why),
         }
     }
 
@@ -282,11 +335,12 @@ impl Fleet {
         })
     }
 
-    /// Credential files of a server: its spec's, plus the OAuth grant dangler holds for it.
-    fn credential_files(name: &str, spec: &ServerSpec) -> Vec<PathBuf> {
+    /// Credential files of a server: its spec's, plus the OAuth grant dangler
+    /// holds for it (under its hat's `state_dir` when it wears one).
+    fn credential_files(&self, name: &str, spec: &ServerSpec) -> Vec<PathBuf> {
         let mut files = spec.credential_files();
         if let Ok(Transport::Http { oauth: true, .. }) = spec.transport() {
-            files.push(crate::oauth::store_path(name));
+            files.push(self.cfg().grant_path(name));
         }
         files
     }
@@ -323,17 +377,36 @@ impl Fleet {
         let cfg = self.cfg();
         let children = self.children.lock().await;
         let cache = self.cache.lock().await;
+        let session_hat = self.session_hat();
         let mut rows: Vec<ServerStatus> = cfg
             .servers
             .iter()
-            .map(|(name, spec)| ServerStatus {
-                name: name.clone(),
-                warm: children.contains_key(name),
-                cached_tools: cache.get(name).map(|t| t.len()),
-                identity: spec.identity.clone(),
-                setup_hint: spec.setup_hint.clone(),
-                skill: cfg.skills.get(name).cloned(),
-                disabled: None,
+            .map(|(name, spec)| {
+                let hat = (!spec.neutral).then(|| cfg.hat_of(name)).flatten();
+                // The hat is shown with the identity, so the caller sees the hat before it acts.
+                let identity = match (&spec.hat, &spec.identity) {
+                    (Some(h), Some(i)) => Some(format!("{h}: {i}")),
+                    (Some(h), None) => cfg
+                        .hats
+                        .get(h)
+                        .and_then(|s| s.label.clone())
+                        .map(|l| format!("{h}: {l}")),
+                    (None, i) => i.clone(),
+                };
+                ServerStatus {
+                    name: name.clone(),
+                    warm: children.contains_key(name),
+                    cached_tools: cache.get(name).map(|t| t.len()),
+                    identity,
+                    setup_hint: spec.setup_hint.clone(),
+                    skill: cfg.skills.get(name).cloned(),
+                    disabled: None,
+                    hat,
+                    refused: match cfg.admits(name, &session_hat) {
+                        Admission::Admitted => None,
+                        Admission::OtherHat(why) => Some(why),
+                    },
+                }
             })
             .collect();
         rows.extend(cfg.disabled.iter().map(|(name, reason)| ServerStatus {
@@ -344,6 +417,8 @@ impl Fleet {
             setup_hint: None,
             skill: None,
             disabled: Some(reason.clone()),
+            hat: None,
+            refused: None,
         }));
         rows
     }
@@ -352,6 +427,12 @@ impl Fleet {
     /// Every acquire must be paired with a release.
     async fn acquire(&self, name: &str) -> Result<Peer<RoleClient>> {
         let spec = self.spec(name)?;
+        // The hat boundary sits here because every load and call passes through:
+        // an entry of another hat is refused before anything is spawned or sent.
+        if let Some(why) = self.refusal(name) {
+            anyhow::bail!("{why}");
+        }
+        let cfg = self.cfg();
         let mut children = self.children.lock().await;
         if let Some(child) = children.get_mut(name) {
             // A busy child is shared even when stale; it is retired once idle.
@@ -369,7 +450,8 @@ impl Fleet {
             let owned = name.to_string();
             tokio::spawn(async move { Self::cancel_service(old.service, &owned).await });
         }
-        let credentials: Vec<(PathBuf, Stamp)> = Self::credential_files(name, &spec)
+        let credentials: Vec<(PathBuf, Stamp)> = self
+            .credential_files(name, &spec)
             .into_iter()
             .map(|p| {
                 let s = stamp(&p);
@@ -389,11 +471,24 @@ impl Fleet {
             Transport::Stdio { command } => {
                 let mut cmd = Command::new(&command);
                 cmd.args(&spec.args);
+                // Nothing of dangler's own hat variables leaks into a child...
+                for var in [
+                    "DANGLER_HAT",
+                    "DANGLER_HAT_DIR",
+                    "DANGLER_LOGIN_HINT",
+                    "DANGLER_FILES_DIR",
+                ] {
+                    cmd.env_remove(var);
+                }
                 // env_file (secrets, by reference) merged under the inline env map.
                 for (k, v) in spec
                     .child_env()
                     .with_context(|| format!("environment for '{name}'{hint}"))?
                 {
+                    cmd.env(k, v);
+                }
+                // ...and the entry's own hat goes last, so its env cannot claim another.
+                for (k, v) in cfg.hat_env(name) {
                     cmd.env(k, v);
                 }
                 if let Some(cwd) = &spec.cwd {
@@ -411,7 +506,7 @@ impl Fleet {
             Transport::Http { url, oauth } => {
                 let config = StreamableHttpClientTransportConfig::with_uri(url.clone());
                 if oauth {
-                    let client = crate::oauth::client(name, &url)
+                    let client = crate::oauth::client(name, &url, &cfg.grant_path(name))
                         .await
                         .with_context(|| format!("authorizing '{name}'{hint}"))?;
                     ().serve(StreamableHttpClientTransport::with_client(client, config))
@@ -575,10 +670,23 @@ impl Fleet {
 
     /// Pre-loader mode: spawn every configured server, harvest + persist its schemas,
     /// then reap it. Returns (server, result-summary) per server.
+    /// Entries of another hat are skipped and reported; warm them from a shell
+    /// that wears their hat (`DANGLER_PROJECT_DIR=<a folder in its scope>`).
     pub async fn warm_all(&self) -> Vec<(String, Result<usize>)> {
         let names: Vec<String> = self.cfg().servers.keys().cloned().collect();
         let mut out = Vec::new();
         for name in names {
+            if self.refusal(&name).is_some() {
+                out.push((
+                    name.clone(),
+                    Err(anyhow!(
+                        "skipped: it wears the {} hat, this shell the {} hat",
+                        self.cfg().hat_of(&name).unwrap_or_default(),
+                        self.session_hat()
+                    )),
+                ));
+                continue;
+            }
             let res = self.load(&name).await.map(|t| t.len());
             self.drop_server(&name).await.ok();
             out.push((name, res));
@@ -587,11 +695,19 @@ impl Fleet {
     }
 
     /// Substring search over cached schemas (warm a server with `load` to index it).
+    /// Only entries this session may use are searched; another hat's tools stay unseen.
     pub async fn search(&self, query: &str) -> Vec<ToolHit> {
         let q = query.to_lowercase();
+        let cfg = self.cfg();
+        let session_hat = self.session_hat();
         let cache = self.cache.lock().await;
         let mut hits = Vec::new();
         for (server, tools) in cache.iter() {
+            if !cfg.servers.contains_key(server)
+                || cfg.admits(server, &session_hat) != Admission::Admitted
+            {
+                continue;
+            }
             let identity = self.identity_of(server);
             for t in tools {
                 let desc = t.description.as_deref().unwrap_or("");
@@ -610,11 +726,13 @@ impl Fleet {
 
     /// Servers that have never been loaded (so search can say what it couldn't see).
     pub async fn unindexed(&self) -> Vec<String> {
+        let cfg = self.cfg();
+        let session_hat = self.session_hat();
         let cache = self.cache.lock().await;
-        self.cfg()
-            .servers
+        cfg.servers
             .keys()
             .filter(|n| !cache.contains_key(*n))
+            .filter(|n| cfg.admits(n, &session_hat) == Admission::Admitted)
             .cloned()
             .collect()
     }
@@ -661,6 +779,8 @@ mod tests {
             setup_hint: None,
             skill: None,
             watch: vec![],
+            hat: None,
+            neutral: false,
         }
     }
 
@@ -671,6 +791,7 @@ mod tests {
             source: None,
             children: Mutex::new(HashMap::new()),
             cache: Mutex::new(HashMap::new()),
+            project: std::sync::RwLock::new(None),
         }
     }
 
@@ -683,10 +804,110 @@ mod tests {
             idle_timeout_secs: None,
             extensions_dir: None,
             skills_dir: None,
+            hats: Default::default(),
             servers,
             disabled: Default::default(),
             skills: Default::default(),
+            hat_skills: Default::default(),
         }
+    }
+
+    #[tokio::test]
+    async fn another_hats_entry_is_refused_before_anything_spawns() {
+        let cfg: Config = toml::from_str(
+            r#"
+            [hats.work]
+            state_dir = "C:/s/hats/work"
+            scope = ["C:/Work"]
+
+            [servers.work-mail]
+            command = "dangler-test-no-such-binary"
+            hat = "work"
+
+            [servers.mail]
+            command = "dangler-test-no-such-binary"
+
+            [servers.editor]
+            command = "dangler-test-no-such-binary"
+            neutral = true
+            "#,
+        )
+        .unwrap();
+        cfg.validate().unwrap();
+        let fleet = bare(cfg);
+        fleet
+            .cache
+            .lock()
+            .await
+            .insert("mail".into(), vec![tool("draft_create", "personal mail")]);
+        fleet
+            .cache
+            .lock()
+            .await
+            .insert("work-mail".into(), vec![tool("draft_create", "work mail")]);
+
+        // Unknown project: the personal hat.
+        assert_eq!(fleet.session_hat(), "personal");
+        let err = format!("{:#}", fleet.load("work-mail").await.unwrap_err());
+        assert!(err.contains("wears the work hat"), "{err}");
+        let hits = fleet.search("draft").await;
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].server, "mail");
+
+        // A work project: the reverse, and the refusal comes before any spawn.
+        fleet.set_project(Some((
+            PathBuf::from("C:/Work/campaigns"),
+            "DANGLER_PROJECT_DIR",
+        )));
+        assert_eq!(fleet.session_hat(), "work");
+        let err = format!(
+            "{:#}",
+            fleet.call("mail", "draft_create", None).await.unwrap_err()
+        );
+        assert!(err.contains("wears the personal hat"), "{err}");
+        // admitted entries get as far as the spawn (which fails: the binary does not exist)
+        let err = format!("{:#}", fleet.load("work-mail").await.unwrap_err());
+        assert!(err.contains("spawning"), "{err}");
+        let err = format!("{:#}", fleet.load("editor").await.unwrap_err());
+        assert!(
+            err.contains("spawning"),
+            "neutral tools serve every hat: {err}"
+        );
+        let hits = fleet.search("draft").await;
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].server, "work-mail");
+        assert_eq!(fleet.unindexed().await, vec!["editor".to_string()]);
+
+        let rows = fleet.statuses().await;
+        let row = |n: &str| rows.iter().find(|r| r.name == n).unwrap();
+        assert!(row("mail").refused.is_some());
+        assert!(row("work-mail").refused.is_none());
+        assert_eq!(row("work-mail").hat.as_deref(), Some("work"));
+        assert_eq!(row("editor").hat, None);
+    }
+
+    #[test]
+    fn the_project_comes_from_the_override_then_claude_code() {
+        let _guard = env_lock().blocking_lock();
+        unsafe {
+            std::env::remove_var("DANGLER_PROJECT_DIR");
+            std::env::set_var("CLAUDE_PROJECT_DIR", "C:/Work");
+        }
+        assert_eq!(
+            project_from_env(),
+            Some((PathBuf::from("C:/Work"), "CLAUDE_PROJECT_DIR"))
+        );
+        unsafe { std::env::set_var("DANGLER_PROJECT_DIR", "D:/Other") };
+        assert_eq!(
+            project_from_env(),
+            Some((PathBuf::from("D:/Other"), "DANGLER_PROJECT_DIR"))
+        );
+        unsafe {
+            std::env::remove_var("DANGLER_PROJECT_DIR");
+            std::env::set_var("CLAUDE_PROJECT_DIR", "");
+        }
+        assert_eq!(project_from_env(), None, "an empty variable is no project");
+        unsafe { std::env::remove_var("CLAUDE_PROJECT_DIR") };
     }
 
     #[test]

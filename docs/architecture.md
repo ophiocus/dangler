@@ -65,8 +65,12 @@ registrations — but client-agnostic, self-hosted, and under your config contro
 - `server.rs` — upstream `ServerHandler`: the 5 meta-tools, hand-written JSON schemas,
   dispatch into the fleet.
 - `skills.rs` — every entry's `SKILL.md` resolved, validated, installed into the
-  client's skills directory, stale copies pruned; entries without one disabled.
-- `main.rs` — load config, sync skills, serve stdio (`warm`, `auth`, `skills` subcommands).
+  client's skills directory, stale copies pruned; entries without one disabled. Hats'
+  skills too: a hat without one disables its entries.
+- `hats.rs` — the hat commands (`hats`, `hat revoke`) and the browser that grants a hat's
+  consent. The boundary itself is `Config::admits`, enforced in `Fleet::acquire`.
+- `main.rs` — load config, sync skills, read the session's project, serve stdio (`warm`,
+  `auth [--open]`, `skills`, `hats`, `hat revoke` subcommands).
 
 ## Battle-scar: always drain stderr (resolved 2026-07-22)
 
@@ -127,6 +131,26 @@ works on the next call, with no restart of dangler or of the client.
 The one restart left: an already-running dangler process loads this code only when it
 starts. A new dangler binary reaches each client the next time that client spawns
 dangler.
+
+## Hats: work accounts with a boundary (shipped 2026-12-04)
+
+Every entry used to wear one hat or another only in prose (`identity`). A **hat** makes it
+an object dangler acts on: `[hats.<name>]` says who the account is (`label`,
+`login_hint`), where its secrets live (`state_dir`), where its files land (`files_dir`),
+which browser grants consent (`browser`, Chrome by path), which project folders wear it
+(`scope`), and its rules (`skill`, required). An entry joins with `hat = "<name>"`; entries
+without one wear the implicit `personal` hat; local tools that act as no account carry
+`neutral = true`.
+
+A session wears exactly one hat, read once from its project root (`DANGLER_PROJECT_DIR`,
+else Claude Code's `CLAUDE_PROJECT_DIR`, else the client's first root), and is served
+only that hat's entries plus neutral ones. The check sits in `Fleet::acquire`, which every
+load and call passes, so an entry of another hat is refused before anything is spawned;
+`list_servers` shows it as `other_hat` with the reason, and `search_tools` skips it. An
+unknown project is the personal hat: the boundary fails closed. Grants of a hat's OAuth
+entries live under its `state_dir`; stdio children get `DANGLER_HAT*` variables, set after
+the entry's own `env`. `dangler hats` describes them, `dangler auth --open` opens consent in
+the hat's browser, `dangler hat revoke` is contract end. Full reference: `docs/hats.md`.
 
 ## Extensions (first-party fleet servers)
 
